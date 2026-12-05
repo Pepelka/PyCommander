@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from pathlib import Path
 
 
@@ -40,6 +41,45 @@ def walk_rel_map(root: Path) -> dict[str, tuple[int, float]]:
             except OSError:
                 pass
     return out
+
+
+def iter_simple_word_diff_chunks(s1: str, s2: str):
+    """
+    Yield (left, right, highlight) for simple compare mode.
+
+    Words are paired by index (1st with 1st, …); no insert/delete alignment.
+    Whitespace segments are not highlighted.
+    """
+    tok1 = re.split(r"(\S+)", s1)
+    tok2 = re.split(r"(\S+)", s2)
+    words1 = tok1[1::2]
+    words2 = tok2[1::2]
+    n = max(len(words1), len(words2))
+    words1.extend([""] * (n - len(words1)))
+    words2.extend([""] * (n - len(words2)))
+
+    yield tok1[0] if tok1 else "", tok2[0] if tok2 else "", False
+    for i in range(n):
+        yield words1[i], words2[i], words1[i] != words2[i]
+        sep_i = 2 + 2 * i
+        sep1 = tok1[sep_i] if sep_i < len(tok1) else ""
+        sep2 = tok2[sep_i] if sep_i < len(tok2) else ""
+        yield sep1, sep2, False
+
+
+def split_matching_affixes(s1: str, s2: str) -> tuple[int, int]:
+    """
+    Longest common prefix and suffix (non-overlapping) between two strings.
+    Used so inline compare does not highlight identical tails after an edit.
+    """
+    plen = 0
+    while plen < len(s1) and plen < len(s2) and s1[plen] == s2[plen]:
+        plen += 1
+    max_suffix = min(len(s1) - plen, len(s2) - plen)
+    slen = 0
+    while slen < max_suffix and s1[len(s1) - 1 - slen] == s2[len(s2) - 1 - slen]:
+        slen += 1
+    return plen, slen
 
 
 def diff_trees(left: Path, right: Path) -> dict[str, list[str]]:

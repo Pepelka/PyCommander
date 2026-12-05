@@ -962,30 +962,42 @@ class TotalCommanderApp(tk.Tk):
         run_main_thread_batch(self, title, sources, process_delete, finish_delete)
 
     def action_compare(self):
-        """Compare selected text files line by line (Compare by Content)."""
-        sources = self.active_pane.get_selected_paths()
-        inactive_sources = self.inactive_pane.get_selected_paths()
+        """Compare selected text files line by line (Compare by Content).
+
+        Left pane content always maps to File 1 (left side of compare window),
+        right pane to File 2 — independent of which pane is active (Tab).
+        """
+        left_sources = self.left_pane.get_selected_paths()
+        right_sources = self.right_pane.get_selected_paths()
 
         file1 = None
         file2 = None
 
-        if len(sources) >= 2:
-            file1 = sources[0]
-            file2 = sources[1]
-        elif len(sources) == 1:
-            file1 = sources[0]
-            if inactive_sources:
-                file2 = inactive_sources[0]
-            else:
-                candidate = self.inactive_pane.current_path / file1.name
-                if candidate.exists() or find_archive_root(candidate):
-                    file2 = candidate
+        if left_sources and right_sources:
+            file1 = left_sources[0]
+            file2 = right_sources[0]
+        elif len(left_sources) >= 2:
+            file1 = left_sources[0]
+            file2 = left_sources[1]
+        elif len(right_sources) >= 2:
+            file1 = right_sources[0]
+            file2 = right_sources[1]
+        elif len(left_sources) == 1:
+            file1 = left_sources[0]
+            candidate = self.right_pane.current_path / file1.name
+            if candidate.exists() or find_archive_root(candidate):
+                file2 = candidate
+        elif len(right_sources) == 1:
+            file2 = right_sources[0]
+            candidate = self.left_pane.current_path / file2.name
+            if candidate.exists() or find_archive_root(candidate):
+                file1 = candidate
         else:
-            f1 = self.active_pane.get_focused_path()
-            f2 = self.inactive_pane.get_focused_path()
-            if f1 and not self.active_pane.is_dir(f1):
+            f1 = self.left_pane.get_focused_path()
+            f2 = self.right_pane.get_focused_path()
+            if f1 and not self.left_pane.is_dir(f1):
                 file1 = f1
-            if f2 and not self.inactive_pane.is_dir(f2):
+            if f2 and not self.right_pane.is_dir(f2):
                 file2 = f2
 
         FileCompareWindow(self, file1, file2)
@@ -1064,13 +1076,13 @@ class TotalCommanderApp(tk.Tk):
 
 [ COMPARE BY CONTENT ]
   Ctrl+Alt+C: Compare selected text files side-by-side line by line!
-  - Compares 2 marked files, or active file with file in opposite panel
+  - Left panel → File 1 (left); right panel → File 2 (right), regardless of Tab focus
+  - One marked file: same name in the other panel; or two marks in one panel
   - Line colors: pale red (changed), orange (deleted), green (added), gray (pad)
-  - Within changed lines, differing words/parts are highlighted:
-      red = removed, green = added, yellow = replaced
+  - Checkbox: Advanced word diff (red/green/char); off = yellow, word-by-word (same word count)
   - Synchronized scrolling in lockstep
-  - F7 / Down: Jump to next difference block (in Compare window only)
-  - Shift+F7 / Up: Jump to previous difference block
+  - F7: Jump to next difference block; Shift+F7: previous (arrows move/select text)
+  - Bottom bar: source line, column, view row; select text and Ctrl+C to copy
   - Options: Ignore whitespace, Ignore case, Re-compare
 
 [ FUNCTION KEYS ]
@@ -1138,6 +1150,7 @@ class TotalCommanderApp(tk.Tk):
 [ MARKING / SELECTION ]
   Insert          Toggle mark on current item (☑ red highlight) and move down
   Space           Toggle mark on current item without moving cursor
+  PgUp / PgDn     Move selection by one screen in the file list
   Ctrl+A          Mark all items in the active pane
   Ctrl+D          Unmark / clear all marks in the active pane
   * (Multiply)    Invert marked items in the active pane

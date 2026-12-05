@@ -140,6 +140,8 @@ class FilePane(ttk.Frame):
         self.tree.bind("<Tab>", self._on_tab_key)
         self.tree.bind("<Insert>", self._on_insert_key)
         self.tree.bind("<space>", self._on_space_key)
+        self.tree.bind("<Prior>", lambda e: self._on_page_key(False))
+        self.tree.bind("<Next>", lambda e: self._on_page_key(True))
         self.tree.bind("<<TreeviewSelect>>", lambda e: self.update_status())
         self.tree.bind("<Button-3>", self._on_right_click)
         # macOS / some setups use Button-2 or Control-Click for context menu
@@ -289,6 +291,42 @@ class FilePane(ttk.Frame):
             focus_id = sel[0] if sel else None
         if focus_id:
             self.toggle_mark(focus_id)
+        return "break"
+
+    def _visible_page_size(self) -> int:
+        """Approximate rows visible in the file list (for PgUp/PgDn)."""
+        children = self.tree.get_children()
+        if not children:
+            return 1
+        bbox = self.tree.bbox(children[0])
+        if not bbox:
+            return 12
+        row_h = max(1, bbox[3])
+        return max(1, self.tree.winfo_height() // row_h)
+
+    def _on_page_key(self, forward: bool):
+        """PgDn/PgUp: move focus and selection by one screen of rows (TC-style)."""
+        children = list(self.tree.get_children())
+        if not children:
+            return "break"
+
+        focus_id = self.tree.focus()
+        if not focus_id or focus_id not in children:
+            sel = self.tree.selection()
+            focus_id = sel[0] if sel else children[0]
+
+        idx = children.index(focus_id)
+        step = self._visible_page_size()
+        if forward:
+            new_idx = min(idx + step, len(children) - 1)
+        else:
+            new_idx = max(idx - step, 0)
+
+        target = children[new_idx]
+        self.tree.selection_set(target)
+        self.tree.focus(target)
+        self.tree.see(target)
+        self.update_status()
         return "break"
 
     def _on_right_click(self, event):
