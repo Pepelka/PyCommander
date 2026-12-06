@@ -1,17 +1,9 @@
 """Compare by content window."""
 import os
-import sys
-import shutil
-import stat
-import subprocess
 import threading
-import datetime
-import string
-import zipfile
-import tarfile
 import difflib
 import tkinter as tk
-from tkinter import ttk, messagebox, simpledialog, filedialog
+from tkinter import ttk, messagebox, filedialog
 from pathlib import Path
 
 
@@ -26,6 +18,10 @@ class FileCompareWindow(tk.Toplevel):
         self.parent_app = parent
         self.file1_path = file1
         self.file2_path = file2
+
+        cfg = getattr(parent, "app_config", None)
+        self._ws_default = bool(cfg.get("compare_ignore_ws")) if cfg else False
+        self._case_default = bool(cfg.get("compare_ignore_case")) if cfg else False
 
         self.diff_blocks: list[tuple[int, int]] = []
         self.current_diff_idx: int = -1
@@ -77,11 +73,15 @@ class FileCompareWindow(tk.Toplevel):
         ttk.Button(tb_row, text="↑ Prev Diff (Shift+F7)", command=self.prev_diff).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(tb_row, text="⟳ Re-compare", command=self.compare_files).pack(side=tk.LEFT, padx=(0, 10))
 
-        self.ignore_ws_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(tb_row, text="Ignore Whitespace", variable=self.ignore_ws_var, command=self.compare_files).pack(side=tk.LEFT, padx=(0, 6))
+        self.ignore_ws_var = tk.BooleanVar(value=self._ws_default)
+        ttk.Checkbutton(
+            tb_row, text="Ignore Whitespace", variable=self.ignore_ws_var, command=self._on_option_toggled
+        ).pack(side=tk.LEFT, padx=(0, 6))
 
-        self.ignore_case_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(tb_row, text="Ignore Case", variable=self.ignore_case_var, command=self.compare_files).pack(side=tk.LEFT, padx=(0, 12))
+        self.ignore_case_var = tk.BooleanVar(value=self._case_default)
+        ttk.Checkbutton(
+            tb_row, text="Ignore Case", variable=self.ignore_case_var, command=self._on_option_toggled
+        ).pack(side=tk.LEFT, padx=(0, 12))
 
         ttk.Separator(tb_row, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=8)
         ttk.Checkbutton(
@@ -206,6 +206,13 @@ class FileCompareWindow(tk.Toplevel):
         self.text2.yview_scroll(delta, "units")
         return "break"
 
+    def _on_option_toggled(self):
+        cfg = getattr(self.parent_app, "app_config", None)
+        if cfg is not None:
+            cfg.set("compare_ignore_ws", self.ignore_ws_var.get())
+            cfg.set("compare_ignore_case", self.ignore_case_var.get())
+        self.compare_files()
+
     def _browse_file(self, target_idx: int):
         init_dir = str(self.parent_app.active_pane.current_path)
         path = filedialog.askopenfilename(parent=self, initialdir=init_dir, title=f"Select File {target_idx}")
@@ -226,19 +233,37 @@ class FileCompareWindow(tk.Toplevel):
         p2 = Path(f2_str)
         self._path1 = p1
         self._path2 = p2
+        self.status_lbl.configure(text="Reading files…", foreground="#555555")
 
-        try:
-            content1 = get_file_text(p1)
-        except Exception as e:
-            messagebox.showerror("Error Reading File 1", f"Cannot read '{p1}':\n{e}", parent=self)
-            return
+        # Read on a worker thread so large files do not freeze the UI.
+        dispatcher = getattr(self.parent_app, "ui_dispatcher", None)
 
-        try:
-            content2 = get_file_text(p2)
-        except Exception as e:
-            messagebox.showerror("Error Reading File 2", f"Cannot read '{p2}':\n{e}", parent=self)
-            return
+        def post(fn):
+            if dispatcher is not None:
+                dispatcher.post(fn)
+            else:
+                self.after(0, fn)
 
+        def worker():
+            try:
+                content1 = get_file_text(p1)
+            except Exception as e:
+                post(lambda err=e: self._read_error(p1, err))
+                return
+            try:
+                content2 = get_file_text(p2)
+            except Exception as e:
+                post(lambda err=e: self._read_error(p2, err))
+                return
+            post(lambda: self._render_compare(p1, p2, content1, content2))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _read_error(self, path: Path, error: Exception):
+        self.status_lbl.configure(text="", foreground="#555555")
+        messagebox.showerror("Error Reading File", f"Cannot read '{path}':\n{error}", parent=self)
+
+    def _render_compare(self, p1: Path, p2: Path, content1: str, content2: str):
         self.left_hdr.configure(text=f"File 1: {p1.name} ({format_size(len(content1.encode('utf-8')))})")
         self.right_hdr.configure(text=f"File 2: {p2.name} ({format_size(len(content2.encode('utf-8')))})")
 

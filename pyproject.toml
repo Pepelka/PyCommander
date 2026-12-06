@@ -1,6 +1,6 @@
 [project]
 name = "pycommander"
-version = "0.2.0"
+version = "0.2.1"
 description = "Dual-pane file manager inspired by Total Commander"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -26,4 +26,3 @@ markers = [
 
 [tool.coverage.run]
 source = ["pycommander"]
-omit = ["pycommander/pane.py", "pycommander/app.py", "pycommander/compare_win.py", "pycommander/conflict.py"]

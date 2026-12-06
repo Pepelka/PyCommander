@@ -2,15 +2,22 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
 
 from pycommander.compare_logic import file_hash
 
 
-def find_duplicates(root: Path) -> dict[str, list[Path]]:
+def find_duplicates(
+    root: Path,
+    *,
+    should_cancel: Callable[[], bool] | None = None,
+) -> dict[str, list[Path]]:
     """Return hash -> list of paths for groups with 2+ files."""
     by_size: dict[int, list[Path]] = defaultdict(list)
     for p in root.rglob("*"):
+        if should_cancel is not None and should_cancel():
+            break
         if not p.is_file():
             continue
         try:
@@ -24,6 +31,8 @@ def find_duplicates(root: Path) -> dict[str, list[Path]]:
             continue
         by_hash: dict[str, list[Path]] = defaultdict(list)
         for p in paths:
+            if should_cancel is not None and should_cancel():
+                break
             try:
                 by_hash[file_hash(p)].append(p)
             except OSError:

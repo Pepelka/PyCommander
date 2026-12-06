@@ -1,6 +1,7 @@
 """Reusable Tk dialogs for batch ops and tools."""
 from __future__ import annotations
 
+import threading
 import tkinter as tk
 from tkinter import ttk, messagebox
 
@@ -9,6 +10,31 @@ from pycommander.search import search_files
 from pycommander.compare_logic import diff_trees
 from pycommander.duplicates import find_duplicates
 from pathlib import Path
+
+_MAX_LISTED = 2000
+
+
+def _run_off_ui(app, work, on_done):
+    """Run work() off the Tk main thread and deliver its result to on_done().
+
+    The result is handed back through the app's UiDispatcher, so on_done (and
+    every Tk call it makes) always runs on the main thread. Without a
+    dispatcher the work runs synchronously on the caller's thread instead —
+    the worker thread must never touch Tk directly.
+    """
+    dispatcher = getattr(app, "ui_dispatcher", None)
+    if dispatcher is None:
+        on_done(work())
+        return
+
+    def worker():
+        try:
+            result = work()
+        except Exception as e:  # keep the UI usable even if on_done's contract breaks
+            result = e
+        dispatcher.post(lambda: on_done(result))
+
+    threading.Thread(target=worker, daemon=True).start()
 
 
 def center_toplevel_on_parent(win: tk.Toplevel, parent: tk.Misc) -> None:
@@ -114,23 +140,69 @@ def show_multirename_dialog(parent, names: list[str], on_apply):
 
 def show_search_dialog(parent, root: Path, on_pick):
     win = tk.Toplevel(parent)
+    app = parent
     win.title(f"Search in {root.name}")
     fq = tk.StringVar()
     cq = tk.StringVar()
+    status_var = tk.StringVar(value="Enter a name and press Search.")
     ttk.Entry(win, textvariable=fq, width=40).pack(padx=8, pady=4)
     ttk.Label(win, text="Filename contains").pack()
     ttk.Entry(win, textvariable=cq, width=40).pack(padx=8, pady=4)
     ttk.Label(win, text="Content contains (optional)").pack()
     lb = tk.Listbox(win, height=12, width=80)
     lb.pack(padx=8, pady=4, fill=tk.BOTH, expand=True)
+    ttk.Label(win, textvariable=status_var, anchor=tk.W).pack(fill=tk.X, padx=8)
+
+    btn_row = ttk.Frame(win)
+    btn_row.pack(pady=4)
+    cancel_flag = {"stop": False}
+    search_btn = ttk.Button(btn_row, text="Search")
+    cancel_btn = ttk.Button(btn_row, text="Cancel", state="disabled")
+    search_btn.pack(side=tk.LEFT, padx=2)
+    cancel_btn.pack(side=tk.LEFT, padx=2)
+    lb.bind("<Double-Button-1>", lambda e: on_pick(Path(lb.get(lb.curselection()[0])) if lb.curselection() else None))
 
     def run():
-        lb.delete(0, tk.END)
-        for p in search_files(root, name_contains=fq.get(), content_contains=cq.get()):
-            lb.insert(tk.END, str(p))
+        cancel_flag["stop"] = False
+        search_btn.configure(state="disabled")
+        cancel_btn.configure(state="normal")
+        status_var.set("Searching…")
+        name_q = fq.get()
+        content_q = cq.get()
 
-    ttk.Button(win, text="Search", command=run).pack()
-    lb.bind("<Double-Button-1>", lambda e: on_pick(Path(lb.get(lb.curselection()[0])) if lb.curselection() else None))
+        def search():
+            try:
+                hits = search_files(
+                    root,
+                    name_contains=name_q,
+                    content_contains=content_q,
+                    should_cancel=lambda: cancel_flag["stop"],
+                )
+                error = None
+            except Exception as e:
+                hits, error = [], e
+            return hits, error, cancel_flag["stop"]
+
+        def show(result):
+            hits, error, cancelled = result
+            lb.delete(0, tk.END)
+            for p in hits[:_MAX_LISTED]:
+                lb.insert(tk.END, str(p))
+            if error is not None:
+                text = f"Search failed: {error}"
+            else:
+                note = " (cancelled)" if cancelled else ""
+                extra = f", first {_MAX_LISTED} shown" if len(hits) > _MAX_LISTED else ""
+                text = f"{len(hits)} match(es){note}{extra}"
+            status_var.set(text)
+            search_btn.configure(state="normal")
+            cancel_btn.configure(state="disabled")
+
+        _run_off_ui(app, search, show)
+
+    search_btn.configure(command=run)
+    cancel_btn.configure(command=lambda: cancel_flag.update(stop=True))
+    return win
 
 
 def show_sync_summary(parent, left: Path, right: Path):
@@ -147,7 +219,55 @@ def show_sync_summary(parent, left: Path, right: Path):
 
 
 def show_duplicates_dialog(parent, root: Path):
-    groups = find_duplicates(root)
-    lines = [f"{len(v)} files — {v[0].name}" for v in groups.values()]
-    text = "\n".join(lines[:40]) if lines else "No duplicates found."
-    messagebox.showinfo("Duplicate Files", text, parent=parent)
+    win = tk.Toplevel(parent)
+    app = parent
+    win.title(f"Find Duplicates in {root.name}")
+    status_var = tk.StringVar(value="Press Search to scan for duplicate files.")
+    lb = tk.Listbox(win, height=14, width=80)
+    lb.pack(padx=8, pady=4, fill=tk.BOTH, expand=True)
+    ttk.Label(win, textvariable=status_var, anchor=tk.W).pack(fill=tk.X, padx=8)
+
+    btn_row = ttk.Frame(win)
+    btn_row.pack(pady=4)
+    cancel_flag = {"stop": False}
+    search_btn = ttk.Button(btn_row, text="Search")
+    cancel_btn = ttk.Button(btn_row, text="Cancel", state="disabled")
+    search_btn.pack(side=tk.LEFT, padx=2)
+    cancel_btn.pack(side=tk.LEFT, padx=2)
+
+    def run():
+        cancel_flag["stop"] = False
+        search_btn.configure(state="disabled")
+        cancel_btn.configure(state="normal")
+        status_var.set("Scanning…")
+
+        def scan():
+            try:
+                groups = find_duplicates(root, should_cancel=lambda: cancel_flag["stop"])
+                error = None
+            except Exception as e:
+                groups, error = {}, e
+            return groups, error, cancel_flag["stop"]
+
+        def show(result):
+            groups, error, cancelled = result
+            lb.delete(0, tk.END)
+            if error is not None:
+                status_var.set(f"Scan failed: {error}")
+            else:
+                lines = [f"{len(v)} files — {v[0].name}" for v in groups.values()]
+                for line in lines[:_MAX_LISTED]:
+                    lb.insert(tk.END, line)
+                note = " (cancelled — partial results)" if cancelled else ""
+                status_var.set(
+                    f"{len(lines)} duplicate group(s){note}"
+                    + (f", first {_MAX_LISTED} shown" if len(lines) > _MAX_LISTED else "")
+                )
+            search_btn.configure(state="normal")
+            cancel_btn.configure(state="disabled")
+
+        _run_off_ui(app, scan, show)
+
+    search_btn.configure(command=run)
+    cancel_btn.configure(command=lambda: cancel_flag.update(stop=True))
+    return win

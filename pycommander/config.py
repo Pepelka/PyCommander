@@ -9,11 +9,9 @@ from pathlib import Path
 DEFAULTS: dict = {
     "show_hidden": False,
     "prefer_marks_for_ops": True,
-    "column_widths": {},
     "last_left_path": "",
     "last_right_path": "",
     "bookmarks": [],
-    "open_with_recent": [],
     "copy_verify_hash": False,
     "quick_view_enabled": False,
     "refresh_cap": 5000,

@@ -6,11 +6,6 @@ import stat
 import subprocess
 import threading
 import datetime
-import string
-import re
-import zipfile
-import tarfile
-import difflib
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, filedialog
 from pathlib import Path
@@ -22,8 +17,7 @@ from pycommander.archives import (
     extract_archive_item,
     is_archive_file,
 )
-from pycommander.utils import format_size, get_file_bytes, get_file_text
-from pycommander.paths import get_path_info
+from pycommander.utils import format_size
 from pycommander.conflict import ConflictResolver
 from pycommander.operations import copy_file_with_conflict, copy_dir_with_conflict, move_with_conflict
 from pycommander.pane import FilePane
@@ -32,7 +26,7 @@ from pycommander.text_viewer import open_viewer, open_editor, open_text_window
 from pycommander.session_paths import session_start_path
 from pycommander.config import AppConfig
 from pycommander.delete_ops import delete_one_path
-from pycommander.file_batch import run_main_thread_batch
+from pycommander.file_batch import UiDispatcher, run_batch_task
 from pycommander.dialogs import (
     show_multirename_dialog,
     show_search_dialog,
@@ -55,6 +49,23 @@ try:
 except ImportError:  # pragma: no cover
     Observer = None  # type: ignore
     FileSystemEventHandler = object  # type: ignore
+
+
+class _WatchHandler(FileSystemEventHandler):
+    """Forward watchdog events to the UI thread.
+
+    Watchdog callbacks run on its own thread; Tk must never be touched from
+    there, so the debounced refresh is marshalled via the app's dispatcher.
+    """
+
+    def __init__(self, app_ref, pane_ref):
+        self.app_ref = app_ref
+        self.pane_ref = pane_ref
+
+    def on_any_event(self, event):
+        dispatcher = getattr(self.app_ref, "ui_dispatcher", None)
+        if dispatcher is not None:
+            dispatcher.post(lambda: self.app_ref._schedule_watch_refresh(self.pane_ref))
 
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -84,7 +95,6 @@ class TotalCommanderApp(tk.Tk):
         # Explorer-style file clipboard: {"mode": "copy"|"cut", "paths": [Path, ...]}
         self.file_clipboard: dict | None = None
         self.app_config = AppConfig()
-        self._delete_permanent = False
         self._fs_observer = None
         self._watch_path: str | None = None
         self._watch_refresh_after: str | None = None
@@ -92,6 +102,8 @@ class TotalCommanderApp(tk.Tk):
         self._watchdog_gen = 0
         logging.basicConfig(level=logging.INFO)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        # Marshals Tk calls from worker threads (batch ops, watchdog) onto the main thread.
+        self.ui_dispatcher = UiDispatcher(self)
 
         self._build_menu()
         self._build_layout()
@@ -259,29 +271,43 @@ class TotalCommanderApp(tk.Tk):
         self.bind("<F6>", lambda e: self.action_move())
         self.bind("<F7>", lambda e: self.action_mkdir())
         self.bind("<F8>", lambda e: self.action_delete())
-        self.bind("<Delete>", lambda e: self.action_delete())
-        self.bind("<Shift-Delete>", lambda e: (self.action_delete(permanent=True), "break")[1])
-        self.bind("<Control-f>", lambda e: self._focus_active_filter())
-        self.bind("<Control-F>", lambda e: self._focus_active_filter())
+        self.bind("<Delete>", lambda e: self._guarded(self.action_delete)())
+        self.bind(
+            "<Shift-Delete>",
+            lambda e: (
+                None if self._focus_is_text_input() else self.action_delete(permanent=True),
+                "break",
+            )[1],
+        )
+        self.bind("<Control-f>", lambda e: self._guarded(self._focus_active_filter)())
+        self.bind("<Control-F>", lambda e: self._guarded(self._focus_active_filter)())
         for i in range(1, 10):
             self.bind(f"<Control-Key-{i}>", lambda e, n=i: self.action_bookmark_go(n - 1))
         self.bind("<F9>", lambda e: self.action_open_terminal())
         self.bind("<F10>", lambda e: self._on_close())
-        self.bind("<Control-r>", lambda e: self.refresh_both())
-        self.bind("<Control-a>", lambda e: self.action_select_all())
-        self.bind("<Control-d>", lambda e: self.action_unselect_all())
+        self.bind("<Control-r>", lambda e: self._guarded(self.refresh_both)())
+        self.bind("<Control-a>", lambda e: self._guarded(self.action_select_all)())
+        self.bind("<Control-d>", lambda e: self._guarded(self.action_unselect_all)())
         self.bind("<Control-x>", lambda e: self._shortcut_clipboard("cut"))
         self.bind("<Control-c>", lambda e: self._shortcut_clipboard("copy"))
         self.bind("<Control-v>", lambda e: self._shortcut_clipboard("paste"))
-        self.bind("<KP_Multiply>", lambda e: self.action_invert_selection())
-        self.bind("<asterisk>", lambda e: self.action_invert_selection())
-        self.bind("<equal>", lambda e: self.action_sync_panes())
+        self.bind("<KP_Multiply>", lambda e: self._guarded(self.action_invert_selection)())
+        self.bind("<asterisk>", lambda e: self._guarded(self.action_invert_selection)())
+        self.bind("<equal>", lambda e: self._guarded(self.action_sync_panes)())
         self.bind("<Alt-Return>", lambda e: self.action_properties())
         self.bind("<Control-Alt-c>", lambda e: self.action_compare())
         self.bind("<Control-Alt-C>", lambda e: self.action_compare())
         self.bind("<Alt-Left>", lambda e: self.active_pane.history_back())
         self.bind("<Alt-Right>", lambda e: self.active_pane.history_forward())
         self.bind("<Alt-Down>", lambda e: self.active_pane.show_history_menu())
+
+    def _guarded(self, fn):
+        """Skip a global shortcut while the user is typing in a text field."""
+        def handler():
+            if self._focus_is_text_input():
+                return None
+            return fn()
+        return handler
 
     def persist_pane_paths(self):
         """Remember both pane cwd values (including virtual archive paths)."""
@@ -349,28 +375,13 @@ class TotalCommanderApp(tk.Tk):
         self.inactive_pane.navigate_to(self.active_pane.current_path)
 
     def action_select_all(self):
-        pane = self.active_pane
-        items = [i for i in pane.tree.get_children() if i != ".."]
-        pane.marked_items = set(items)
-        for iid in items:
-            pane._update_item_visual(iid)
-        pane.update_status()
+        self.active_pane.mark_all()
 
     def action_unselect_all(self):
-        pane = self.active_pane
-        old_marked = list(pane.marked_items)
-        pane.marked_items.clear()
-        for iid in old_marked:
-            pane._update_item_visual(iid)
-        pane.update_status()
+        self.active_pane.unmark_all()
 
     def action_invert_selection(self):
-        pane = self.active_pane
-        all_items = [i for i in pane.tree.get_children() if i != ".."]
-        pane.marked_items = {i for i in all_items if i not in pane.marked_items}
-        for iid in all_items:
-            pane._update_item_visual(iid)
-        pane.update_status()
+        self.active_pane.invert_marks()
 
     def action_open_terminal(self, shell_cmd: str | None = None):
         """F9: Open an external interactive terminal window in the active pane's folder."""
@@ -519,8 +530,8 @@ class TotalCommanderApp(tk.Tk):
 
     # --- File Operations ---
 
-    def _focus_is_text_input(self) -> bool:
-        w = self.focus_get()
+    def _focus_is_text_input(self, widget=None) -> bool:
+        w = widget if widget is not None else self.focus_get()
         if w is None:
             return False
         cls = w.winfo_class()
@@ -604,7 +615,7 @@ class TotalCommanderApp(tk.Tk):
                         return
                 except (OSError, ValueError):
                     pass
-                if move_with_conflict(src, dst, resolver) == "cancelled":
+                if move_with_conflict(src, dst, resolver, errors) == "cancelled":
                     resolver.cancelled = True
                 return
             self._copy_item_to_dir(src, dest_dir, resolver, errors)
@@ -619,7 +630,7 @@ class TotalCommanderApp(tk.Tk):
                 self.active_pane.refresh(select_name=sources[0].name)
 
         title = "Moving…" if paste_mode == "cut" else "Pasting…"
-        run_main_thread_batch(self, title, sources, process_paste, finish_paste)
+        run_batch_task(self, title, sources, process_paste, finish_paste)
 
     def action_create_shortcut(self):
         """Create Windows .lnk shortcuts to selected items in the current folder."""
@@ -774,9 +785,9 @@ class TotalCommanderApp(tk.Tk):
             if not ok and resolver.cancelled:
                 return
         elif src.is_dir():
-            if copy_dir_with_conflict(src, target_dir / src.name, resolver) == "cancelled":
+            if copy_dir_with_conflict(src, target_dir / src.name, resolver, errors) == "cancelled":
                 resolver.cancelled = True
-        elif copy_file_with_conflict(src, target_dir, resolver) == "cancelled":
+        elif copy_file_with_conflict(src, target_dir, resolver, errors) == "cancelled":
             resolver.cancelled = True
 
     def action_copy(self):
@@ -831,7 +842,7 @@ class TotalCommanderApp(tk.Tk):
                 self.inactive_pane.refresh(preserve_focus=True)
             self.cmd_prompt_var.set(f"{self.active_pane.current_path}>")
 
-        run_main_thread_batch(
+        run_batch_task(
             self,
             "Copying…",
             sources,
@@ -874,7 +885,7 @@ class TotalCommanderApp(tk.Tk):
                 dst = target_path
             else:
                 dst = target_path / src.name
-            if move_with_conflict(src, dst, resolver) == "cancelled":
+            if move_with_conflict(src, dst, resolver, errors) == "cancelled":
                 resolver.cancelled = True
 
         def finish_move(errors: list[str], cancelled: bool):
@@ -899,7 +910,7 @@ class TotalCommanderApp(tk.Tk):
                 self.inactive_pane.refresh(preserve_focus=True)
             self.cmd_prompt_var.set(f"{self.active_pane.current_path}>")
 
-        run_main_thread_batch(self, "Moving…", sources, process_move, finish_move)
+        run_batch_task(self, "Moving…", sources, process_move, finish_move)
 
     def action_mkdir(self):
         """F7: Create a new directory in the active pane."""
@@ -922,8 +933,6 @@ class TotalCommanderApp(tk.Tk):
 
     def action_delete(self, permanent: bool = False):
         """F8 / Delete: Recycle Bin; Shift+Del = permanent."""
-        permanent = permanent or self._delete_permanent
-        self._delete_permanent = False
         if find_archive_root(self.active_pane.current_path):
             messagebox.showinfo("Archive Notice", "Deleting items from archives is not supported.", parent=self)
             return
@@ -959,7 +968,7 @@ class TotalCommanderApp(tk.Tk):
             self.refresh_both()
 
         title = "Deleting permanently…" if delete_perm else "Deleting…"
-        run_main_thread_batch(self, title, sources, process_delete, finish_delete)
+        run_batch_task(self, title, sources, process_delete, finish_delete)
 
     def action_compare(self):
         """Compare selected text files line by line (Compare by Content).
@@ -1094,7 +1103,8 @@ class TotalCommanderApp(tk.Tk):
                     - Up to 4 MB preview (folders: size summary)
   F4              Editor: line numbers, find/replace (Ctrl+F / Ctrl+H)
                     - Save Ctrl+S, save & close, go to line Ctrl+G, unsaved prompt
-                    - Encoding (auto / utf-8 / cp1252 / …), large-file confirm
+                    - Encoding (auto / utf-8 / cp1252 / …); large files open
+                      read-only and truncated (saving those is blocked)
   F5              Copy / Extract marked items from active to inactive pane
   F6              Move / Rename marked items to inactive pane
   F7              Create a new directory (MkDir) in the active pane
@@ -1225,12 +1235,22 @@ class TotalCommanderApp(tk.Tk):
         def apply(pattern: str):
             from pycommander.multirename import expand_rename
 
+            errors: list[str] = []
             for i, n in enumerate(names):
                 src = self.active_pane.current_path / n
                 new_name = expand_rename(n, pattern, i + 1)
                 dst = src.parent / new_name
                 if src != dst:
-                    src.rename(dst)
+                    try:
+                        src.rename(dst)
+                    except Exception as e:
+                        errors.append(f"{n}: {e}")
+            if errors:
+                messagebox.showerror(
+                    "Multi-Rename Errors",
+                    "\n".join(errors[:20]) + ("\n..." if len(errors) > 20 else ""),
+                    parent=self,
+                )
             self.active_pane.refresh()
 
         show_multirename_dialog(self, names, apply)
@@ -1297,28 +1317,12 @@ class TotalCommanderApp(tk.Tk):
         old = self._fs_observer
         self._fs_observer = None
 
-        class _H(FileSystemEventHandler):
-            def __init__(self, app_ref, pane_ref):
-                self.app_ref = app_ref
-                self.pane_ref = pane_ref
-
-            def on_any_event(self, event):
-                aid = self.app_ref._watch_refresh_after
-                if aid:
-                    try:
-                        self.app_ref.after_cancel(aid)
-                    except Exception:
-                        pass
-                self.app_ref._watch_refresh_after = self.app_ref.after(
-                    1200, lambda: self.pane_ref.refresh(preserve_focus=True)
-                )
-
         def start_observer():
             if gen != self._watchdog_gen:
                 return
             try:
                 obs = Observer()
-                obs.schedule(_H(self, pane_ref), path_key, recursive=False)
+                obs.schedule(_WatchHandler(self, pane_ref), path_key, recursive=False)
                 obs.daemon = True
                 obs.start()
                 if gen == self._watchdog_gen:
@@ -1343,10 +1347,23 @@ class TotalCommanderApp(tk.Tk):
         else:
             start_observer()
 
+    def _schedule_watch_refresh(self, pane: FilePane):
+        """UI-thread side of the watcher: debounce refreshes 1.2 s after events."""
+        if self._watch_refresh_after:
+            try:
+                self.after_cancel(self._watch_refresh_after)
+            except Exception:
+                pass
+        self._watch_refresh_after = self.after(1200, lambda: pane.refresh(preserve_focus=True))
+
     def _try_setup_dnd(self):
         if DND_FILES is None:
             return
         try:
+            # tkdnd must be loaded into this root before any drop_target_register
+            # call; without it the Tcl command does not exist.
+            if TkinterDnD is not None and hasattr(TkinterDnD, "require"):
+                TkinterDnD.require(self)
             for pane in (self.left_pane, self.right_pane):
                 pane.tree.drop_target_register(DND_FILES)
                 pane.tree.dnd_bind(
@@ -1377,7 +1394,7 @@ class TotalCommanderApp(tk.Tk):
                 messagebox.showerror("Drop Errors", "\n".join(errors), parent=self)
             target_pane.refresh()
 
-        run_main_thread_batch(
+        run_batch_task(
             self,
             "Copying…",
             paths,

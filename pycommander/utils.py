@@ -47,13 +47,15 @@ def format_datetime(ts: float) -> str:
         return "Unknown"
 
 
-def get_file_bytes(path: Path) -> bytes:
+def get_file_bytes(path: Path, limit: int | None = None) -> bytes:
+    """Read bytes from a regular file (optionally capped) or an archive member."""
     from pycommander.archives import find_archive_root, read_archive_file
-    """Read bytes from regular file or archive member."""
+
     arch_info = find_archive_root(path)
     if arch_info:
         return read_archive_file(arch_info[0], arch_info[1])
-    return path.read_bytes()
+    with open(path, "rb") as f:
+        return f.read(limit) if limit else f.read()
 
 
 def get_file_text(path: Path) -> str:

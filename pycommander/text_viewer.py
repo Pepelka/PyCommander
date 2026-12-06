@@ -29,6 +29,14 @@ _NAV_SCROLL_KEYS = frozenset(
     }
 )
 
+# Keys allowed in read-only views (navigation + shortcuts, no editing).
+_ALLOWED_VIEW_KEYS = frozenset(
+    {
+        "Left", "Right", "Up", "Down", "Home", "End",
+        "Prior", "Next", "Tab", "Escape", "F3",
+    }
+)
+
 
 def detect_text_content(raw: bytes, encoding: str = "auto") -> tuple[str, str]:
     """Return (text, encoding_used). Uses charset_normalizer when auto."""
@@ -81,6 +89,7 @@ class TextWorkbench(tk.Toplevel):
         self.on_saved = on_saved
         self._modified = False
         self._hex_mode = False
+        self._truncated = False
         self._raw: bytes | None = None
         self._encoding = tk.StringVar(value="auto")
         self._wrap = tk.BooleanVar(value=False)
@@ -235,28 +244,35 @@ class TextWorkbench(tk.Toplevel):
     def _load_file(self):
         if not self.path:
             return
+        self._truncated = False
+        raw: bytes
+        size: int
         try:
-            raw = get_file_bytes(self.path)
+            if find_archive_virtual(self.path):
+                # Archive members are read whole (they are usually small).
+                raw = get_file_bytes(self.path)
+                size = len(raw)
+            else:
+                size = self.path.stat().st_size
+                if size > MAX_VIEW_BYTES:
+                    if self.editable and messagebox.askyesno(
+                        "Large file",
+                        f"File is {format_size(size)}. Open in editor anyway?",
+                        parent=self,
+                    ):
+                        raw = get_file_bytes(self.path)
+                    else:
+                        raw = get_file_bytes(self.path, MAX_VIEW_BYTES)
+                        self._truncated = True
+                else:
+                    raw = get_file_bytes(self.path)
         except Exception as e:
             messagebox.showerror("Open Error", str(e), parent=self)
             return
 
-        truncated = False
-        if len(raw) > MAX_VIEW_BYTES and not self.editable:
-            raw = raw[:MAX_VIEW_BYTES]
-            truncated = True
-        elif len(raw) > MAX_VIEW_BYTES and self.editable:
-            if not messagebox.askyesno(
-                "Large file",
-                f"File is {format_size(len(raw))}. Open in editor anyway?",
-                parent=self,
-            ):
-                raw = raw[:MAX_VIEW_BYTES]
-                truncated = True
-
         self._raw = raw
         self._hex_mode = False
-        self._set_text_content(raw, truncated)
+        self._set_text_content(raw, self._truncated)
 
     def _set_text_content(self, raw: bytes, truncated: bool = False):
         if self._hex_mode:
@@ -273,7 +289,9 @@ class TextWorkbench(tk.Toplevel):
         self.text.configure(state=tk.NORMAL)
         self.text.delete("1.0", tk.END)
         self.text.insert("1.0", content)
-        if not self.editable:
+        if not self.editable or getattr(self, "_truncated", False):
+            # Read-only behaviour also for a truncated editor buffer: the tail
+            # is not in memory, so editing it and saving would destroy data.
             self._apply_viewer_readonly()
         else:
             self.text.edit_modified(False)
@@ -284,7 +302,7 @@ class TextWorkbench(tk.Toplevel):
             size = self.path.stat().st_size if self.path and not find_archive_virtual(self.path) else len(raw)
         except OSError:
             size = len(raw)
-        extra = " [truncated]" if truncated else ""
+        extra = " [truncated — read-only]" if getattr(self, "_truncated", False) else (" [truncated]" if truncated else "")
         self._status_base = f"{format_size(size)} | encoding: {enc_label}{extra}"
         self._update_title()
         self._update_caret_status()
@@ -409,27 +427,21 @@ class TextWorkbench(tk.Toplevel):
         if getattr(self, "_viewer_key_bound", False):
             return
         self._viewer_key_bound = True
+        self.text.bind("<KeyPress>", self._viewer_key_filter, add="+")
 
-        _allowed = frozenset(
-            {
-                "Left", "Right", "Up", "Down", "Home", "End",
-                "Prior", "Next", "Tab", "Escape", "F3",
-            }
-        )
-
-        def _on_viewer_key(event):
-            if event.state & 0x4:  # Ctrl
-                if event.keysym.lower() in ("c", "a", "f", "h", "g"):
-                    return None
-            if event.keysym in _allowed:
+    def _viewer_key_filter(self, event):
+        """Block editing keystrokes in a read-only view (typing, paste, cut)."""
+        if event.state & 0x4:  # Ctrl
+            if event.keysym.lower() in ("c", "a", "f", "h", "g"):
                 return None
-            if event.char and event.char.isprintable():
-                return "break"
-            if event.keysym in ("BackSpace", "Delete", "Return", "space"):
-                return "break"
+            return "break"  # block every other Ctrl combo (paste/cut/...)
+        if event.keysym in _ALLOWED_VIEW_KEYS:
             return None
-
-        self.text.bind("<KeyPress>", _on_viewer_key, add="+")
+        if event.char and event.char.isprintable():
+            return "break"
+        if event.keysym in ("BackSpace", "Delete", "Return", "space"):
+            return "break"
+        return None
 
     def _show_find(self):
         self._hide_replace()
@@ -564,6 +576,13 @@ class TextWorkbench(tk.Toplevel):
 
     def _save(self) -> bool:
         if not self.editable or not self.path:
+            return False
+        if getattr(self, "_truncated", False):
+            messagebox.showerror(
+                "Save Error",
+                "This file was truncated on open; saving is disabled to prevent data loss.",
+                parent=self,
+            )
             return False
         enc = self._encoding.get()
         if enc == "auto":

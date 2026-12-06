@@ -1,4 +1,5 @@
 """Overwrite confirmation UI and conflict resolver."""
+import threading
 import tkinter as tk
 from tkinter import ttk
 from pathlib import Path
@@ -195,12 +196,18 @@ class ConflictResolver:
         self.skip_all = False
         self.cancelled = False
         self.progress_dialog: "OperationProgressDialog | None" = None
+        # UiDispatcher when the batch runs in a worker thread; None when the
+        # caller is already on the Tk main thread.
+        self.ui = None
 
     def report_file(self, path: Path | str) -> None:
         """Update progress detail while copying a single file inside a folder."""
         if self.progress_dialog and not self.cancelled:
             name = path.name if isinstance(path, Path) else str(path)
-            self.progress_dialog.set_detail(name)
+            if self.ui is not None:
+                self.ui.post(lambda n=name: self.progress_dialog.set_detail(n))
+            else:
+                self.progress_dialog.set_detail(name)
 
     def resolve(self, src_info: dict, dst_info: dict, dst_path: Path) -> str:
         """
@@ -216,10 +223,35 @@ class ConflictResolver:
         if self.overwrite_all:
             return "overwrite"
 
+        if self.ui is not None:
+            return self._apply_result(self._resolve_via_ui(src_info, dst_info, dst_path))
+
         dlg = OverwriteConfirmDialog(self.parent, src_info, dst_info, dst_path)
         dlg.wait_window()
-        res = getattr(dlg, "result", "cancel")
+        return self._apply_result(getattr(dlg, "result", "cancel"))
 
+    def _resolve_via_ui(self, src_info: dict, dst_info: dict, dst_path: Path) -> str:
+        """Show the overwrite prompt on the Tk main thread and wait for the answer."""
+        result: dict[str, str] = {}
+        done = threading.Event()
+
+        def ask():
+            try:
+                dlg = OverwriteConfirmDialog(self.parent, src_info, dst_info, dst_path)
+                dlg.wait_window()  # local event loop until the user answers
+                result["value"] = getattr(dlg, "result", "cancel")
+            except Exception:
+                result["value"] = "cancel"
+            finally:
+                done.set()
+
+        self.ui.post(ask)
+        while not done.wait(0.05):
+            # Keep waiting; the answer arrives once the UI thread processes the prompt.
+            pass
+        return result.get("value", "cancel")
+
+    def _apply_result(self, res: str) -> str:
         if res == "cancel" or not res:
             self.cancelled = True
             return "cancel"
