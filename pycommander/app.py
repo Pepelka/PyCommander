@@ -318,6 +318,8 @@ class TotalCommanderApp(tk.Tk):
         self.persist_pane_paths()
         self.app_config.flush()
         self._stop_watchdog_async()
+        if self.ui_dispatcher is not None:
+            self.ui_dispatcher.shutdown()
         self.destroy()
 
     def set_active_pane(self, pane: FilePane):

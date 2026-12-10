@@ -8,9 +8,9 @@ if str(ROOT) not in sys.path:
 import pytest
 
 
-@pytest.fixture()
-def tk_root():
-    """A hidden Tk root; skips when no display is available."""
+@pytest.fixture(scope="session")
+def _tk_session():
+    """One Tk root for the whole test run (tkinter misbehaves with many roots)."""
     tk = pytest.importorskip("tkinter")
     try:
         root = tk.Tk()
@@ -22,6 +22,27 @@ def tk_root():
         root.destroy()
     except Exception:
         pass
+
+
+@pytest.fixture()
+def tk_root(_tk_session):
+    yield _tk_session
+    for child in list(_tk_session.winfo_children()):
+        try:
+            child.destroy()
+        except Exception:
+            pass
+
+
+@pytest.fixture()
+def ui_host(tk_root):
+    """Tk root with UiDispatcher for tool-dialog tests (avoids extra TotalCommanderApp)."""
+    from pycommander.file_batch import UiDispatcher
+
+    tk_root.ui_dispatcher = UiDispatcher(tk_root)
+    yield tk_root
+    tk_root.ui_dispatcher.shutdown()
+    del tk_root.ui_dispatcher
 
 
 class FakeAppConfig:
@@ -85,6 +106,9 @@ def app_instance(tmp_path, monkeypatch):
     app._stop_watchdog_async()
     yield app
     try:
+        dispatcher = getattr(app, "ui_dispatcher", None)
+        if dispatcher is not None:
+            dispatcher.shutdown()
         app.destroy()
     except Exception:
         pass
@@ -95,11 +119,15 @@ def pump_ui(app, condition, timeout=5.0):
     import time
 
     deadline = time.time() + timeout
+    dispatcher = getattr(app, "ui_dispatcher", None)
+    tk = getattr(app, "_tk_root", app)
     while time.time() < deadline:
         try:
-            app.update()
+            tk.update()
         except Exception:
             return False
+        if dispatcher is not None:
+            dispatcher.drain()
         if condition():
             return True
         time.sleep(0.01)

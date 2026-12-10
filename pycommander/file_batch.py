@@ -29,15 +29,22 @@ class UiDispatcher:
         self.root = root
         self._poll_ms = poll_ms
         self._q: queue.Queue[Callable[[], None]] = queue.Queue()
+        self._stopped = False
         try:
             root.after(self._poll_ms, self._poll)
         except Exception:  # pragma: no cover - dead root
             pass
 
+    def shutdown(self) -> None:
+        """Stop scheduling polls (call before destroying the Tk root)."""
+        self._stopped = True
+        self.drain()
+
     def post(self, fn: Callable[[], None]) -> None:
         self._q.put(fn)
 
-    def _poll(self) -> None:
+    def drain(self) -> None:
+        """Run pending callbacks on the current (main) thread."""
         while True:
             try:
                 fn = self._q.get_nowait()
@@ -47,6 +54,11 @@ class UiDispatcher:
                 fn()
             except Exception:  # keep the poller alive no matter what a callback did
                 LOG.exception("UI dispatcher callback failed")
+
+    def _poll(self) -> None:
+        if self._stopped:
+            return
+        self.drain()
         try:
             self.root.after(self._poll_ms, self._poll)
         except Exception:  # root destroyed

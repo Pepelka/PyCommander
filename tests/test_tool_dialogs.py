@@ -29,7 +29,7 @@ def _status(win):
     return win.getvar(var_name)
 
 
-def test_search_dialog_runs_in_background(app_instance, tmp_path):
+def test_search_dialog_runs_in_background(ui_host, tmp_path):
     (tmp_path / "needle.txt").write_text("x", encoding="utf-8")
     (tmp_path / "other.txt").write_text("y", encoding="utf-8")
 
@@ -43,13 +43,13 @@ def test_search_dialog_runs_in_background(app_instance, tmp_path):
     monkey = pytest.MonkeyPatch()
     monkey.setattr(pycommander_dialogs, "search_files", spy)
     try:
-        win = show_search_dialog(app_instance, tmp_path, lambda p: None)
+        win = show_search_dialog(ui_host, tmp_path, lambda p: None)
         lb = _widgets(win, tk.Listbox)[0]
         name_entry = _widgets(win, ttk.Entry)[0]
         name_entry.insert(0, "needle")
         search_btn = [b for b in _widgets(win, ttk.Button) if b.cget("text") == "Search"][0]
         search_btn.invoke()
-        assert pump_ui(app_instance, lambda: lb.size() == 1 and "match" in _status(win))
+        assert pump_ui(ui_host, lambda: lb.size() == 1 and "match" in _status(win))
         assert "needle.txt" in lb.get(0)
         # the scan itself ran off the UI thread
         assert threads_seen and threads_seen[0] != threading.main_thread().name
@@ -58,7 +58,7 @@ def test_search_dialog_runs_in_background(app_instance, tmp_path):
         win.destroy()
 
 
-def test_duplicates_dialog_runs_in_background(app_instance, tmp_path):
+def test_duplicates_dialog_runs_in_background(ui_host, tmp_path):
     data = b"same bytes"
     (tmp_path / "a.bin").write_bytes(data)
     (tmp_path / "b.bin").write_bytes(data)
@@ -73,11 +73,11 @@ def test_duplicates_dialog_runs_in_background(app_instance, tmp_path):
     monkey = pytest.MonkeyPatch()
     monkey.setattr(pycommander_dialogs, "find_duplicates", spy)
     try:
-        win = show_duplicates_dialog(app_instance, tmp_path)
+        win = show_duplicates_dialog(ui_host, tmp_path)
         lb = _widgets(win, tk.Listbox)[0]
         search_btn = [b for b in _widgets(win, ttk.Button) if b.cget("text") == "Search"][0]
         search_btn.invoke()
-        assert pump_ui(app_instance, lambda: lb.size() == 1 and "group" in _status(win))
+        assert pump_ui(ui_host, lambda: lb.size() == 1 and "group" in _status(win))
         assert "2 files" in lb.get(0)
         assert threads_seen and threads_seen[0] != threading.main_thread().name
     finally:

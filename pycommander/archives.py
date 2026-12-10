@@ -3,6 +3,7 @@ import os
 import stat
 import datetime
 import shutil
+import tempfile
 import zipfile
 import tarfile
 from pathlib import Path
@@ -370,6 +371,27 @@ def _extract_tar_member(archive_path: Path, tf, m, relpath: str, dest_dir: Path,
     return True
 
 
+def _read_7z_members(z, stored_names: list[str]) -> dict[str, bytes]:
+    """Read 7z members into memory (py7zr has extract(), not read())."""
+    if not stored_names:
+        return {}
+    out: dict[str, bytes] = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        z.extract(path=root, targets=stored_names)
+        for stored in stored_names:
+            path = root / stored.replace("\\", "/")
+            if not path.is_file():
+                path = root / Path(stored.replace("\\", "/")).name
+            if not path.is_file():
+                continue
+            payload = path.read_bytes()
+            rel = _member_rel_name(stored)
+            out[rel] = payload
+            out[stored] = payload
+    return out
+
+
 def _extract_7z(archive_path: Path, relpath: str, dest_dir: Path, resolver) -> bool:
     if py7zr is None:
         return False
@@ -392,7 +414,7 @@ def _extract_7z(archive_path: Path, relpath: str, dest_dir: Path, resolver) -> b
             return True
         if resolver is not None and resolver.cancelled:
             return False
-        data = z.read([f.filename for f in targets]) or {}
+        data = _read_7z_members(z, [f.filename for f in targets])
         for f in targets:
             if resolver is not None and resolver.cancelled:
                 return False
@@ -426,7 +448,7 @@ def _extract_7z_member(archive_path: Path, z, f, relpath: str, dest_dir: Path, r
         return False
     if act == "skip":
         return True
-    payload = z.read([f.filename]).get(f.filename)
+    payload = _read_7z_members(z, [f.filename]).get(f.filename)
     if payload is None:
         return False
     out_path.write_bytes(payload)
@@ -445,7 +467,7 @@ def _read_7z_file(archive_path: Path, relpath: str) -> bytes:
         stored = {_member_rel_name(f.filename): f.filename for f in z.list()}
         if relpath not in stored:
             raise FileNotFoundError(f"Not a regular file in archive: {relpath}")
-        data = z.read([stored[relpath]]) or {}
+        data = _read_7z_members(z, [stored[relpath]])
     payload = data.get(relpath, data.get(stored[relpath]))
     if payload is None:
         raise FileNotFoundError(f"Not a regular file in archive: {relpath}")
