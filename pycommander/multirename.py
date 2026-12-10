@@ -29,7 +29,3 @@ def expand_rename(name: str, pattern: str, index: int) -> str:
 
 def preview_renames(names: list[str], pattern: str) -> list[tuple[str, str]]:
     return [(n, expand_rename(n, pattern, i + 1)) for i, n in enumerate(names)]
-
-
-def regex_rename(name: str, pattern: str, replacement: str) -> str:
-    return re.sub(pattern, replacement, name)

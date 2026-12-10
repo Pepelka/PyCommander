@@ -2,23 +2,15 @@
 import os
 import sys
 import shutil
-import stat
 import subprocess
-import threading
 import datetime
-import string
-import re
-import zipfile
-import tarfile
-import difflib
 import tkinter as tk
-from tkinter import ttk, messagebox, simpledialog, filedialog
+from tkinter import ttk, messagebox, filedialog
 from pathlib import Path
 
 
-from pycommander.utils import format_size, format_datetime, get_available_drives, get_file_bytes, get_file_text
+from pycommander.utils import format_size, get_available_drives, get_file_bytes
 from pycommander.archives import is_archive_file, find_archive_root, list_archive_entries
-from pycommander.paths import get_path_info
 from pycommander.selection import resolve_selection_paths, filter_entries, is_hidden_entry
 from pycommander.session_paths import normalize_stored_path
 
@@ -39,6 +31,7 @@ class FilePane(ttk.Frame):
         self.history_index: int = 0
         self.path_history: list[Path] = [self.current_path]
         self._cached_entries: list[dict] = []
+        self._entry_index: dict[str, dict] = {}
         self._entries_truncated = False
         self.quick_filter_var = tk.StringVar(value="")
         self._filter_after: str | None = None
@@ -144,8 +137,8 @@ class FilePane(ttk.Frame):
         self.tree.bind("<Next>", lambda e: self._on_page_key(True))
         self.tree.bind("<<TreeviewSelect>>", lambda e: self.update_status())
         self.tree.bind("<Button-3>", self._on_right_click)
-        # macOS / some setups use Button-2 or Control-Click for context menu
-        self.tree.bind("<Control-Button-1>", self._on_right_click)
+        # Ctrl+Click keeps the native Treeview extended-selection toggle
+        # (context menu is on right-click / Shift+F10 / Menu key)
         self.tree.bind("<Shift-F10>", self._on_context_menu_key)
         self.tree.bind("<App>", self._on_context_menu_key)  # Menu key on Windows keyboards
 
@@ -195,7 +188,7 @@ class FilePane(ttk.Frame):
             self.quick_view.insert(tk.END, "(no file preview)")
         else:
             try:
-                raw = get_file_bytes(path)[:2048]
+                raw = get_file_bytes(path, 2048)
                 try:
                     text = raw.decode("utf-8")
                 except UnicodeDecodeError:
@@ -237,9 +230,16 @@ class FilePane(ttk.Frame):
     def _update_item_visual(self, iid: str):
         if iid == ".." or not self.tree.exists(iid):
             return
-        item_path = self.current_path / iid
-        is_directory = self.is_dir(item_path)
-        is_arch = not is_directory and is_archive_file(item_path)
+        entry = self._entry_index.get(iid)
+        if entry is not None:
+            # Cached metadata from the last listing — no filesystem access,
+            # so marking thousands of rows stays instant.
+            is_directory = entry["is_dir"]
+            is_arch = not is_directory and bool(entry.get("is_archive"))
+        else:
+            item_path = self.current_path / iid
+            is_directory = self.is_dir(item_path)
+            is_arch = not is_directory and is_archive_file(item_path)
         marked = iid in self.marked_items
         if is_directory:
             disp_name = f"☑ 📁 [{iid}]" if marked else f"📁 [{iid}]"
@@ -266,6 +266,30 @@ class FilePane(ttk.Frame):
         else:
             self.marked_items.add(iid)
         self._update_item_visual(iid)
+        self.update_status()
+
+    def mark_all(self):
+        """Mark every listed item (Ctrl+A)."""
+        items = [i for i in self.tree.get_children() if i != ".."]
+        self.marked_items = set(items)
+        for iid in items:
+            self._update_item_visual(iid)
+        self.update_status()
+
+    def unmark_all(self):
+        """Clear all marks (Ctrl+D)."""
+        old_marked = list(self.marked_items)
+        self.marked_items.clear()
+        for iid in old_marked:
+            self._update_item_visual(iid)
+        self.update_status()
+
+    def invert_marks(self):
+        """Invert marks (*) — uses the cached listing, no filesystem calls."""
+        all_items = [i for i in self.tree.get_children() if i != ".."]
+        self.marked_items = {i for i in all_items if i not in self.marked_items}
+        for iid in all_items:
+            self._update_item_visual(iid)
         self.update_status()
 
     def _on_insert_key(self, event):
@@ -889,10 +913,15 @@ class FilePane(ttk.Frame):
                             "is_archive": is_arch,
                             "path": Path(entry.path),
                         })
+            except FileNotFoundError:
+                # The pane's folder vanished (deleted/renamed/unplugged):
+                # fall back to the nearest existing ancestor instead of raising.
+                return self._recover_missing_folder(select_name=select_name, preserve_focus=preserve_focus)
             except PermissionError:
                 pass
 
         self._cached_entries = list(entries)
+        self._entry_index = {e["name"]: e for e in self._cached_entries}
         fq = self.quick_filter_var.get().strip()
         if fq:
             entries = filter_entries(entries, fq)
@@ -988,6 +1017,37 @@ class FilePane(ttk.Frame):
                     self.tree.see(target_iid)
 
         self.update_status(len(dirs), len(files), sum(f["size"] for f in files))
+
+    def _recover_missing_folder(self, select_name=None, preserve_focus=True, _depth=0):
+        """Fall back to the nearest existing ancestor when the folder is gone."""
+        target = self.current_path
+        while target.parent != target:
+            target = target.parent
+            try:
+                if target.exists():
+                    break
+            except OSError:
+                continue
+        self.current_path = target
+        self.path_var.set(str(target))
+        try:
+            drive_path = target
+            if os.name == "nt" and drive_path.drive:
+                self.drive_var.set(drive_path.drive + "\\")
+        except Exception:
+            pass
+        if _depth < 2:
+            try:
+                self.refresh(select_name=select_name, preserve_focus=preserve_focus)
+            except Exception:
+                pass
+            return
+        # Last resort (target itself vanished too): show an empty listing.
+        self.tree.delete(*self.tree.get_children())
+        self._cached_entries = []
+        self._entry_index = {}
+        self._entries_truncated = False
+        self.update_status(0, 0, 0)
 
     def update_status(self, num_dirs=None, num_files=None, total_size=None):
         if self._status_after:

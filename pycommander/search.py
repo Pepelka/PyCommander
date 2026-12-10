@@ -1,6 +1,7 @@
 """Filesystem search (name and optional content)."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 
@@ -10,6 +11,7 @@ def search_files(
     name_contains: str = "",
     content_contains: str = "",
     max_content_bytes: int = 256_000,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> list[Path]:
     root = root.resolve()
     if not root.is_dir():
@@ -19,6 +21,8 @@ def search_files(
     hits: list[Path] = []
 
     for p in root.rglob("*"):
+        if should_cancel is not None and should_cancel():
+            break
         if not p.is_file():
             continue
         if name_q and name_q not in p.name.lower():
